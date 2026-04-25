@@ -1,0 +1,99 @@
+---
+# ============================================================
+#  deploy_databases.yml
+#  Builds (or copies pre-built) DbUpDeployer and runs it on
+#  the target Windows / SQL Server host.
+#
+#  Usage:
+#    # All databases auto-discovered under D:\Before
+#    ansible-playbook deploy_databases.yml -i inventory.ini
+#
+#    # Specific databases
+#    ansible-playbook deploy_databases.yml -i inventory.ini \
+#      -e "target_databases=AppDB,ReportDB"
+#
+#    # Dry-run
+#    ansible-playbook deploy_databases.yml -i inventory.ini \
+#      -e "what_if=true"
+#
+#    # Different version label
+#    ansible-playbook deploy_databases.yml -i inventory.ini \
+#      -e "deployment_version=2.3.1" -e "deploy_environment=PROD"
+# ============================================================
+
+- name: Deploy SQL databases with DbUpDeployer
+  hosts: sql_servers
+  gather_facts: false
+
+  vars:
+    # ── Deployment parameters ────────────────────────────────
+    target_databases:          ""         # comma-sep; empty = auto-discover
+    deployment_version:        "1.0.0"
+    deploy_environment:        "DEV"
+    what_if:                   false
+    stop_on_first_error:       true
+    scripts_root:              'D:\Before'
+    system_database:           "DbDeploySystem"
+    create_db_if_not_exists:   true
+    validate_before_deploy:    true
+
+    # ── File paths on target ─────────────────────────────────
+    deploy_root:               'C:\DbUpDeployer'
+    exe_path:                  'C:\DbUpDeployer\DbUpDeployer.exe'
+
+    # ── Source (pre-built publish output on controller) ──────
+    local_publish_path:        "./publish"   # dotnet publish -o ./publish
+
+  tasks:
+
+    # 1. Ensure deployment directory exists on target
+    - name: Create deployer directory on target
+      ansible.windows.win_file:
+        path:  "{{ deploy_root }}"
+        state: directory
+
+    # 2. Copy the published .NET executable (and deps) to the target
+    - name: Copy DbUpDeployer publish output to target
+      ansible.windows.win_copy:
+        src:   "{{ local_publish_path }}/"
+        dest:  "{{ deploy_root }}\\"
+        force: true
+
+    # 3. Run the deployer
+    - name: Run DbUpDeployer
+      ansible.windows.win_powershell:
+        script: |
+          $params = @(
+              "--Deployment:SqlInstance=localhost",
+              "--Deployment:SystemDatabase={{ system_database }}",
+              "--Deployment:ScriptsRootFolder={{ scripts_root }}",
+              "--Deployment:DeploymentVersion={{ deployment_version }}",
+              "--Deployment:Environment={{ deploy_environment }}",
+              "--Deployment:WhatIf={{ what_if | lower }}",
+              "--Deployment:StopOnFirstError={{ stop_on_first_error | lower }}",
+              "--Deployment:CreateDatabaseIfNotExists={{ create_db_if_not_exists | lower }}",
+              "--Deployment:ValidateScriptsBeforeDeploy={{ validate_before_deploy | lower }}"
+          )
+
+          if ("{{ target_databases }}" -ne "") {
+              $params += "--Deployment:TargetDatabase={{ target_databases }}"
+          }
+
+          & "{{ exe_path }}" @params
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "DbUpDeployer exited with code $LASTEXITCODE"
+          }
+        error_action: stop
+      register: deploy_result
+
+    # 4. Print output
+    - name: Show deployment output
+      ansible.builtin.debug:
+        msg: "{{ deploy_result.output | default([]) }}"
+
+    # 5. Fail the play if the deployer indicated failure
+    - name: Assert deployment succeeded
+      ansible.builtin.fail:
+        msg: "Deployment reported failures – review output above."
+      when: deploy_result.rc is defined and deploy_result.rc != 0
